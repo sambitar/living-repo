@@ -109,6 +109,22 @@ uv venv && uv pip install -e .
 
 ---
 
+## What Can Be Done With `living-repo`
+
+Because `living-repo` decouples **triggers** (RTGit contracts) from **capabilities** (SKL skill packages) and **acceptance checks** (`.living-repo.toml`), you can automate any scoped maintenance task where "done" can be proven by a deterministic check:
+
+| Use Case | Trigger | Skill | Claimed Scope | Proof (`check_profile`) |
+|---|---|---|---|---|
+| **Fix failing tests & lint** | CI fails on `main` | `test_healer` *(included)* | `src/**` (tests protected) | `unittest` / `pytest` / `cargo test` |
+| **Keep docs in sync** | Code merges to `main` | `doc_syncer` *(included)* | `README.md`, `docs/**` | Doc / link / `skl-lint` check |
+| **Patch CVEs & deps** | `pip-audit` / `cargo audit` / cron | Custom SKL skill | `pyproject.toml`, `Cargo.toml` | Audit + full test suite |
+| **Repo hygiene & migrations** | Scheduled cron or release | Custom SKL skill | Targeted module glob | Typecheck + formatter + tests |
+| **Issue-to-PR triage** | Labeled GitHub Issue (`auto-heal`) | `test_healer` / custom | Narrow issue-scoped files | Repro test + suite |
+
+Every run follows the same rule: **the skill can only touch the files claimed in the contract, tests/protected paths stay locked, and a verified `living/<contract-id>` branch is only created if both the check and the verifier pass.**
+
+---
+
 ## Automate with GitHub Actions
 
 Want CI failures to heal themselves and open verified Pull Requests automatically? See [examples/github-action/self-heal.yml](examples/github-action/self-heal.yml) for a drop-in workflow template that:
