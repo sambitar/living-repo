@@ -56,7 +56,7 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 ## Trust and Containment
 
 - Worker skills propose typed whole-file replacements and deletions (`propose_edit`). They execute nothing; the host applies edits, and only inside the disposable Checkout.
-- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (`HOME` pointed at an empty temp directory; only `PATH`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
+- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (`HOME` pointed at an empty temp directory; only `PATH`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). When `--sandbox auto` (default) or `--sandbox required` is used, checks run inside an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) that denies network access and host writes outside the Checkout and temp directories. Use `--sandbox required` in CI/production so checks fail closed if no OS sandbox is available.
 - Check output is streamed in 4 KiB chunks into a fixed 64 KiB buffer; excess is drained and discarded, so a process that spams gigabytes costs O(1) memory. On POSIX the child also receives lightweight `RLIMIT_CPU` and `RLIMIT_NOFILE` bounds and is killed by process group on timeout.
 - Write authority comes only from file claims whose mode is explicitly write-capable (`exclusive`, `shared`). Unknown modes fail closed, and non-file claims never grant write scope.
 - Sensitive paths (secrets, keys, `.git`) are never read or written. File contents handed to a worker are capped (256 KiB), symlinks escaping the repo are rejected, and skipped binaries are reported rather than hidden.
@@ -98,7 +98,7 @@ Normal runs leave partial branches untouched (they are not reaped) and report `n
 - No local retry cap or backoff for released contracts; a flapping provider is retried on every run.
 - Contracts are processed serially; there is no bounded worker pool.
 - Accepting, activating, and verifying are subject to RTGit's participant trust policy. An enrolled, signed participant is required (`--no-sign` is development-only), and agent participants may be unable to activate standing contracts.
-- The check runs unsandboxed. `RLIMIT_CPU`/`RLIMIT_NOFILE`, a ref snapshot, and `core.hooksPath` pointed at an empty directory are resource limits and detectors, not containment.
+- When running with `--sandbox none` (or `--sandbox auto` on a host without `sandbox-exec`/`bwrap`), `RLIMIT_CPU`/`RLIMIT_NOFILE`, ref snapshots, and `core.hooksPath` are detectors/limits rather than full OS containment; use `--sandbox required` in production.
 - Partial `living/<id>` branches require an explicit `--reconcile`; there is no automatic crash-recovery loop.
 - Discovery uses `contract list --json` plus the committed `.rtgit/contracts/<id>.json`; a first-class `contract show --json` is an open upstream ask.
 
@@ -181,6 +181,7 @@ living_repo/
   engine.py        LivingEngine: resolve -> claim -> Checkout -> propose -> check -> audit -> verify -> settle
   errors.py        Typed error hierarchy (SetupError, ConfigError, ScopeError, RtgitError, ...)
   setup_skills.py  Generates living_repo/skills/ packages via skl.create_skill
+  sandbox.py       OS-level check sandboxing (macOS sandbox-exec, Linux bwrap)
   cli.py           living-repo demo | run
   skills/
     test_healer/   Proposes minimal scoped fixes for failing checks
@@ -195,6 +196,7 @@ tests/
   test_rtgit_gateway.py
   test_checkout.py
   test_living_repo.py
+  test_adversarial.py
 GLOSSARY.md           Canonical domain vocabulary
 docs/adr/             Architecture Decision Records
 docs/IMPLEMENTATION.md  Layer plan and acceptance criteria

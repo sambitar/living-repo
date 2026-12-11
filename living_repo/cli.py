@@ -175,7 +175,12 @@ def run_repo(args: argparse.Namespace) -> int:
 
     outcomes: List[RunOutcome] = []
     code = 0
-    with LivingEngine(repo, gateway, provider=default_provider()) as engine:
+    with LivingEngine(
+        repo,
+        gateway,
+        provider=default_provider(),
+        sandbox=getattr(args, "sandbox", "auto"),
+    ) as engine:
         for ref in refs:
             try:
                 outcome = engine.process_contract(
@@ -249,7 +254,12 @@ def run_reconcile(args: argparse.Namespace) -> int:
 
     outcomes: List[RunOutcome] = []
     code = 0
-    with LivingEngine(repo, gateway, provider=default_provider()) as engine:
+    with LivingEngine(
+        repo,
+        gateway,
+        provider=default_provider(),
+        sandbox=getattr(args, "sandbox", "auto"),
+    ) as engine:
         for contract_id in targets:
             try:
                 outcome = engine.reconcile(contract_id, dry_run=args.dry_run)
@@ -315,6 +325,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     run_p.add_argument(
         "--no-sign", action="store_true", help="Development only: commit unsigned"
+    )
+    run_p.add_argument(
+        "--sandbox",
+        choices=("auto", "required", "none"),
+        default="auto",
+        help="OS sandbox mode for acceptance checks (default: auto)",
     )
 
     args = parser.parse_args(argv)

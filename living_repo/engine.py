@@ -38,6 +38,7 @@ from .errors import (
 )
 from .metadata import parse_metadata
 from .rtgit import RtgitGateway
+from .sandbox import SandboxMode, wrap_check_command
 from .scope import (
     ContractScope,
     build_scope,
@@ -91,6 +92,7 @@ class LivingEngine:
         skills_root: Optional[Path] = None,
         max_requests: int = 12,
         db_path: Optional[Path] = None,
+        sandbox: SandboxMode = "auto",
     ) -> None:
         self.repo_path = Path(repo_path).resolve()
         self.gateway = gateway
@@ -99,6 +101,7 @@ class LivingEngine:
         self.skills_root = Path(skills_root) if skills_root else SKILLS_DIR
         self.max_requests = max_requests
         self.store = SqliteStore(str(db_path)) if db_path else None
+        self.sandbox: SandboxMode = sandbox
 
     def close(self) -> None:
         if self.store is not None:
@@ -521,10 +524,19 @@ class LivingEngine:
         env = {key: os.environ[key] for key in _SAFE_CHECK_ENV_KEYS if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         with tempfile.TemporaryDirectory(prefix="living_check_home_") as check_home:
+            home_path = Path(check_home)
             env["HOME"] = check_home
+            tmp_env = env.get("TMPDIR") or env.get("TEMP") or env.get("TMP")
+            cmd, _ = wrap_check_command(
+                profile.command,
+                worktree=cwd,
+                check_home=home_path,
+                tmp_dir=Path(tmp_env) if tmp_env else None,
+                mode=self.sandbox,
+            )
             try:
                 proc = subprocess.Popen(
-                    list(profile.command),
+                    cmd,
                     cwd=str(cwd),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,

@@ -2,9 +2,7 @@
 #
 # Required repository secrets / variables:
 #   secrets.LLM_API_KEY        - API key for any OpenAI-compatible provider (OpenAI, DeepSeek, OpenRouter, etc.)
-#   secrets.RTGIT_SIGNING_KEY  - Optional SSH private key for signed production commits. When unset,
-#                                the workflow falls back to `--no-sign`, which is for
-#                                development/demo use only.
+#   secrets.RTGIT_SIGNING_KEY  - Required SSH private key for signed RTGit commits (fails closed if unset)
 #   vars.SKL_API_URL           - Optional chat-completions endpoint URL (defaults to DeepSeek if omitted)
 #   vars.SKL_MODEL             - Optional model name (e.g. gpt-4o-mini, deepseek-chat)
 #   vars.LIVING_REPO_ACTOR     - RTGit participant ID (e.g. prt_...)
@@ -58,8 +56,9 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install rtgit and living-repo
+      - name: Install rtgit, living-repo, and bubblewrap sandbox
         run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
           cargo install --git https://github.com/sambitar/rtgit --locked
           python -m pip install git+https://github.com/sambitar/living-repo.git
 
@@ -68,13 +67,13 @@ jobs:
           git config user.name "living-repo[bot]"
           git config user.email "living-repo-bot@users.noreply.github.com"
 
-      - name: Configure signed commits (production)
+      - name: Configure signed commits (required)
         env:
           RTGIT_SIGNING_KEY: ${{ secrets.RTGIT_SIGNING_KEY }}
         run: |
           if [ -z "$RTGIT_SIGNING_KEY" ]; then
-            echo "::notice::RTGIT_SIGNING_KEY is unset; commits will be unsigned (--no-sign, development/demo only)."
-            exit 0
+            echo "::error::secrets.RTGIT_SIGNING_KEY is required for signed RTGit commits."
+            exit 1
           fi
           key="$RUNNER_TEMP/rtgit-signing-key"
           umask 077
@@ -89,13 +88,8 @@ jobs:
           PROFILE: ${{ vars.LIVING_REPO_PROFILE || 'unit' }}
           ACTOR: ${{ vars.LIVING_REPO_ACTOR }}
           RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
-          RTGIT_SIGNING_KEY: ${{ secrets.RTGIT_SIGNING_KEY }}
         run: |
           DESCRIPTION="$(printf 'CI failed on main.\n\n```living-repo\n{"v": 1, "skill": "test_healer", "check_profile": "%s"}\n```' "$PROFILE")"
-          SIGN_ARGS=()
-          if [ -z "$RTGIT_SIGNING_KEY" ]; then
-            SIGN_ARGS+=(--no-sign)
-          fi
           rtgit contract new \
             --title "Heal failing CI run #$RUN_NUMBER" \
             --description "$DESCRIPTION" \
@@ -104,8 +98,7 @@ jobs:
             --unassigned \
             --require-test-evidence \
             --standing \
-            --as "$ACTOR" \
-            "${SIGN_ARGS[@]}"
+            --as "$ACTOR"
 
       - name: Run living-repo
         id: heal
@@ -115,13 +108,8 @@ jobs:
           SKL_MODEL: ${{ vars.SKL_MODEL }}
           LIVING_REPO_ACTOR: ${{ vars.LIVING_REPO_ACTOR }}
           CONTRACT_ID: ${{ inputs.contract_id }}
-          RTGIT_SIGNING_KEY: ${{ secrets.RTGIT_SIGNING_KEY }}
         run: |
-          ARGS=(--json)
-          if [ -z "$RTGIT_SIGNING_KEY" ]; then
-            echo "::warning::RTGIT_SIGNING_KEY is unset; --no-sign is for development/demo only."
-            ARGS+=(--no-sign)
-          fi
+          ARGS=(--sandbox required --json)
           if [ -n "$CONTRACT_ID" ]; then
             ARGS+=(--contract "$CONTRACT_ID")
           fi
