@@ -1,0 +1,115 @@
+# Drop-in template: copy to `.github/workflows/self-heal.yml` in any Living Repository.
+#
+# Required repository secrets / variables:
+#   secrets.LLM_API_KEY       - API key for any OpenAI-compatible provider (OpenAI, DeepSeek, OpenRouter, etc.)
+#   vars.SKL_API_URL          - Optional chat-completions endpoint URL (defaults to DeepSeek if omitted)
+#   vars.SKL_MODEL            - Optional model name (e.g. gpt-4o-mini, deepseek-chat, claude/openrouter)
+#   vars.LIVING_REPO_ACTOR    - RTGit participant ID (e.g. prt_...)
+#   vars.LIVING_REPO_PROFILE  - Check profile name in `.living-repo.toml` (default: unit)
+
+name: Self-Heal
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      contract_id:
+        description: "Optional existing RTGit contract ID to process"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  heal:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust (to install rtgit)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install rtgit and living-repo
+        run: |
+          cargo install --git https://github.com/sambitar/rtgit --locked
+          python -m pip install git+https://github.com/sambitar/living-repo.git
+
+      - name: Configure git identity
+        run: |
+          git config user.name "living-repo[bot]"
+          git config user.email "living-repo-bot@users.noreply.github.com"
+
+      - name: Open RTGit contract on CI failure
+        if: github.event_name == 'workflow_run' && inputs.contract_id == ''
+        env:
+          PROFILE: ${{ vars.LIVING_REPO_PROFILE || 'unit' }}
+          ACTOR: ${{ vars.LIVING_REPO_ACTOR }}
+        run: |
+          rtgit contract new \
+            --title "Heal failing CI run #${{ github.event.workflow_run.run_number }}" \
+            --description $'CI failed on main.\n\n```living-repo\n{"v": 1, "skill": "test_healer", "check_profile": "'"$PROFILE"'"}\n```' \
+            --objective "Fix the failing check in profile $PROFILE" \
+            --claim "exclusive:file_glob:src/**" \
+            --unassigned \
+            --require-test-evidence \
+            --standing \
+            --as "$ACTOR" \
+            --no-sign
+
+      - name: Run living-repo
+        id: heal
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.LLM_API_KEY }}
+          SKL_API_URL: ${{ vars.SKL_API_URL }}
+          SKL_MODEL: ${{ vars.SKL_MODEL }}
+          LIVING_REPO_ACTOR: ${{ vars.LIVING_REPO_ACTOR }}
+        run: |
+          ARGS=(--no-sign --json)
+          if [ -n "${{ inputs.contract_id }}" ]; then
+            ARGS+=(--contract "${{ inputs.contract_id }}")
+          fi
+          living-repo run . "${ARGS[@]}" | tee outcomes.json
+
+      - name: Push verified branches and open Pull Requests
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+
+          outcomes = json.loads(Path("outcomes.json").read_text())
+          for o in outcomes:
+              if not o.get("verified") or not o.get("branch"):
+                  continue
+              branch = o["branch"]
+              cid = o["contract_id"]
+              subprocess.run(["git", "push", "-u", "origin", branch], check=True)
+              subprocess.run([
+                  "gh", "pr", "create",
+                  "--head", branch,
+                  "--base", "main",
+                  "--title", f"living-repo: {cid} ({o['skill']})",
+                  "--body", (
+                      f"Verified by **living-repo** for RTGit contract `{cid}`.\n\n"
+                      f"- **Skill**: `{o['skill']}`\n"
+                      f"- **Applied**: `{', '.join(o.get('applied_paths', []))}`\n"
+                      f"- **Commit**: `{o.get('commit')}`\n"
+                      f"- **Reason**: {o.get('reason')}\n"
+                  ),
+              ], check=False)
+          PY

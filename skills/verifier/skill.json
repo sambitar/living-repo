@@ -1,0 +1,71 @@
+{
+  "apiVersion": "skl/v1",
+  "name": "verifier",
+  "version": "0.1.0",
+  "description": "Reject-only review of a proposed change against the contract.",
+  "model": null,
+  "mode": "json",
+  "input": {
+    "type": "object",
+    "properties": {
+      "contract_id": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "objective": {
+        "type": "string"
+      },
+      "writable_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "changed_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "diff": {
+        "type": "string"
+      },
+      "check_passed": {
+        "type": "boolean"
+      },
+      "check_output": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "contract_id",
+      "title",
+      "objective",
+      "writable_paths",
+      "changed_paths",
+      "diff",
+      "check_passed",
+      "check_output"
+    ]
+  },
+  "output": {
+    "type": "object",
+    "properties": {
+      "approved": {
+        "type": "boolean"
+      },
+      "reason": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "approved",
+      "reason"
+    ]
+  },
+  "tools": [],
+  "examples": [],
+  "evals": []
+}

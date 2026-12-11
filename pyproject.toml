@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "living-repo"
+version = "0.1.0"
+description = "Self-maintaining Git repositories powered by RTGit coordination and SKL (3aL) typed skills"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Sam Bitar"}]
+keywords = ["agents", "rtgit", "skl", "3al", "self-healing", "automation"]
+dependencies = [
+    "skl-3al>=1.0.0",
+]
+
+[project.scripts]
+living-repo = "living_repo.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/sambitar/living-repo"
+Repository = "https://github.com/sambitar/living-repo"
+Issues = "https://github.com/sambitar/living-repo/issues"
+
+[tool.setuptools.packages.find]
+include = ["living_repo*"]

@@ -1,0 +1,78 @@
+{
+  "apiVersion": "skl/v1",
+  "name": "doc_syncer",
+  "version": "0.1.0",
+  "description": "Update documentation to stay accurate with code changes.",
+  "model": null,
+  "mode": "actions",
+  "input": {
+    "type": "object",
+    "properties": {
+      "contract_id": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      },
+      "objective": {
+        "type": "string"
+      },
+      "writable_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "file_contents": {
+        "type": "string"
+      },
+      "skipped": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "contract_id",
+      "title",
+      "objective",
+      "writable_paths",
+      "file_contents"
+    ]
+  },
+  "output": null,
+  "tools": [
+    {
+      "name": "propose_edit",
+      "description": "Replace the full content of a file, or delete it, inside writable_paths.",
+      "input": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "op": {
+            "enum": [
+              "replace",
+              "delete"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "op",
+          "reason"
+        ]
+      }
+    }
+  ],
+  "examples": [],
+  "evals": []
+}
