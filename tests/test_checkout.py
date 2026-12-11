@@ -13,6 +13,7 @@ from living_repo.checkout import (
     RepoLock,
     audit_changes,
     git_common_dir,
+    living_branches,
     recover_stale,
 )
 from living_repo.errors import CheckoutError
@@ -141,8 +142,15 @@ class CheckoutTests(unittest.TestCase):
 
             self.assertEqual(recovered, ["ctr_dead"])
             self.assertFalse(checkout.worktree_path.exists())
-            self.assertFalse(_branch_exists(repo, "living/ctr_dead"))
+            self.assertTrue(_branch_exists(repo, "living/ctr_dead"))
             self.assertFalse(checkout.meta_path.exists())
+
+    def test_living_branches_lists_contract_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            Checkout.create(repo, "ctr_list")
+
+            self.assertEqual(living_branches(repo), ["ctr_list"])
 
 
 class RefSnapshotTests(unittest.TestCase):

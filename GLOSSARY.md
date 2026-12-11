@@ -67,3 +67,7 @@ _Avoid_: diff, patch list
 **Release**:
 Returning a claimed Contract to the unassigned proposed state after a transient failure, so a later run can claim it again. A released Contract carries no failure evidence; the failure is recorded only in the local run record.
 _Avoid_: unclaim, rollback
+
+**Reconcile**:
+Finishing verification for a partial Checkout when passing evidence is already bound to its branch, or removing the branch and releasing the Contract when the run is incomplete.
+_Avoid_: recover, cleanup

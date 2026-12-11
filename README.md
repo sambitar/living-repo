@@ -57,6 +57,7 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 
 - Worker skills propose typed whole-file replacements and deletions (`propose_edit`). They execute nothing; the host applies edits, and only inside the disposable Checkout.
 - The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (`HOME` pointed at an empty temp directory; only `PATH`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
+- Check output is streamed in 4 KiB chunks into a fixed 64 KiB buffer; excess is drained and discarded, so a process that spams gigabytes costs O(1) memory. On POSIX the child also receives lightweight `RLIMIT_CPU` and `RLIMIT_NOFILE` bounds and is killed by process group on timeout.
 - Write authority comes only from file claims whose mode is explicitly write-capable (`exclusive`, `shared`). Unknown modes fail closed, and non-file claims never grant write scope.
 - Sensitive paths (secrets, keys, `.git`) are never read or written. File contents handed to a worker are capped (256 KiB), symlinks escaping the repo are rejected, and skipped binaries are reported rather than hidden.
 - A Contract's description is data. The fenced ```` ```living-repo ```` JSON block is schema-validated, never executed.
@@ -69,6 +70,26 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 - **Transient** failures (provider/network error, budget exhaustion, malformed model output, evidence or verify CLI failure) **release** the contract back to unassigned `proposed`; a later run may claim it again.
 - **Judgment** failures (check non-zero or timeout, commit-set audit violation, verifier rejection) mark the contract `rejected`. A human or CI must author a new contract.
 - A failed run leaves no branch, no commit, and no RTGit failure evidence; the detail is in the local run record. `--keep-failed` retains the branch and Checkout for inspection.
+- Cleanup failures are never silent: if removing the Checkout or branch fails, `RunOutcome.cleanup_error` is set, the message is appended to `RunOutcome.error`, and the CLI prints a warning to stderr.
+
+---
+
+## Crash Recovery
+
+If a run dies after committing but before verifying, the `living/<contract-id>` branch is preserved. Reconcile it explicitly:
+
+```sh
+living-repo run /path/to/repo --reconcile --actor prt_...
+living-repo run /path/to/repo --reconcile --contract ctr_... --dry-run --actor prt_...
+```
+
+`--reconcile` inspects the contract as committed **on the branch**:
+
+- `verified` → remove the orphan worktree, keep the branch.
+- `accepted`/`active`/`completed` with passing evidence whose commit is an ancestor of the branch head → finish `complete` (when needed) and `verify`, keep the branch.
+- anything else → remove the branch and worktree, then release the contract deterministically.
+
+Normal runs leave partial branches untouched (they are not reaped) and report `needs-reconcile` if asked to process that contract directly.
 
 ---
 
@@ -77,7 +98,8 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 - No local retry cap or backoff for released contracts; a flapping provider is retried on every run.
 - Contracts are processed serially; there is no bounded worker pool.
 - Accepting, activating, and verifying are subject to RTGit's participant trust policy. An enrolled, signed participant is required (`--no-sign` is development-only), and agent participants may be unable to activate standing contracts.
-- The check runs unsandboxed. A ref snapshot and `core.hooksPath` pointed at an empty directory detect hook and ref tampering, but do not contain execution.
+- The check runs unsandboxed. `RLIMIT_CPU`/`RLIMIT_NOFILE`, a ref snapshot, and `core.hooksPath` pointed at an empty directory are resource limits and detectors, not containment.
+- Partial `living/<id>` branches require an explicit `--reconcile`; there is no automatic crash-recovery loop.
 - Discovery uses `contract list --json` plus the committed `.rtgit/contracts/<id>.json`; a first-class `contract show --json` is an open upstream ask.
 
 ---
@@ -105,6 +127,7 @@ uv venv && uv pip install -e .
    ```sh
    living-repo run --dry-run /path/to/repo --actor prt_...
    living-repo run /path/to/repo --actor prt_... --json
+   living-repo run /path/to/repo --reconcile --actor prt_...
    ```
 
 ---
@@ -132,6 +155,7 @@ Want CI failures to heal themselves and open verified Pull Requests automaticall
 1. Triggers when CI fails on `main` (or manually via `workflow_dispatch`).
 2. Opens an RTGit contract and runs `living-repo run` with any OpenAI-compatible model (`LLM_API_KEY`, `SKL_API_URL`, `SKL_MODEL`).
 3. Pushes verified `living/<contract-id>` branches and opens a PR for human review — never pushing directly to `main`.
+4. Passes `inputs.contract_id` and event values through `env:` (never interpolated into `run:` scripts and always quoted), pins third-party actions to full commit SHAs, serialises overlapping runs with `concurrency`, and signs commits with the optional `RTGIT_SIGNING_KEY` secret. Without that secret it falls back to `--no-sign`, which is **development/demo only**.
 
 ---
 

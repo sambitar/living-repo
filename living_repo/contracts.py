@@ -82,6 +82,7 @@ class RunOutcome:
     error: Optional[str] = None
     branch: Optional[str] = None
     commit: Optional[str] = None
+    cleanup_error: Optional[str] = None
 
 
 @dataclass(frozen=True)

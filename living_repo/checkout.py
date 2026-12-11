@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from typing import Iterable, List, Optional, Sequence, Tuple
 
+from .contracts import ContractRecord
 from .errors import CheckoutError
 
 _CONTRACT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -204,6 +205,97 @@ class Checkout:
     def git(self, *args: str, input_text: Optional[str] = None) -> str:
         return _git(self.worktree_path, args, input_text=input_text)
 
+    @classmethod
+    def branch_exists(cls, repo_root: Path, contract_id: str) -> bool:
+        repo = Path(repo_root).resolve()
+        cid = _check_id(contract_id)
+        return _branch_exists(repo, f"living/{cid}")
+
+    @classmethod
+    def open_existing(
+        cls, repo_root: Path, contract_id: str
+    ) -> Optional["Checkout"]:
+        """Attach to an existing `living/<id>` branch for reconciliation."""
+        repo = Path(repo_root).resolve()
+        cid = _check_id(contract_id)
+        git_dir = git_common_dir(repo)
+        branch = f"living/{cid}"
+        if not _branch_exists(repo, branch):
+            return None
+
+        state = git_dir / "living-repo"
+        worktree_path = state / "worktrees" / cid
+        meta_path = state / "meta" / f"{cid}.json"
+        base_commit = _git(repo, ["rev-parse", branch]).strip()
+        (state / "meta").mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "contract_id": cid,
+                    "branch": branch,
+                    "worktree_path": str(worktree_path),
+                    "base_commit": base_commit,
+                    "pid": os.getpid(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cls(
+            repo_root=repo,
+            git_dir=git_dir,
+            contract_id=cid,
+            branch=branch,
+            worktree_path=worktree_path,
+            base_commit=base_commit,
+            meta_path=meta_path,
+        )
+
+    def ensure_worktree(self) -> None:
+        """Materialize a worktree for an existing branch, if one is not present."""
+        if self.worktree_path.exists():
+            return
+        _prune(self.repo_root)
+        self.worktree_path.parent.mkdir(parents=True, exist_ok=True)
+        _git(
+            self.repo_root,
+            ["worktree", "add", str(self.worktree_path), self.branch],
+        )
+
+    def branch_head(self) -> str:
+        return _git(self.repo_root, ["rev-parse", self.branch]).strip()
+
+    def read_branch_contract(self) -> Optional[ContractRecord]:
+        """Read the contract JSON as committed on the branch, not the live tree."""
+        rel = f".rtgit/contracts/{self.contract_id}.json"
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo_root), "show", f"{self.branch}:{rel}"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return None
+        try:
+            return ContractRecord.from_json(json.loads(proc.stdout))
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo_root),
+                "merge-base",
+                "--is-ancestor",
+                ancestor,
+                descendant,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        return proc.returncode == 0
+
     def head(self) -> str:
         return self.git("rev-parse", "HEAD").strip()
 
@@ -296,7 +388,11 @@ def audit_changes(changes: Iterable[Change], permits) -> None:
 
 
 def recover_stale(repo_root: Path) -> List[str]:
-    """Remove Checkouts left behind by dead processes; returns recovered contract ids."""
+    """Remove dead Checkouts but preserve branches for `--reconcile`.
+
+    A crash can leave a branch with committed evidence that is not yet verified;
+    deleting it here would destroy recoverable work.
+    """
     repo = Path(repo_root).resolve()
     git_dir = git_common_dir(repo)
     state = git_dir / "living-repo"
@@ -315,11 +411,27 @@ def recover_stale(repo_root: Path) -> List[str]:
             cid = str(data.get("contract_id") or meta_path.stem)
             worktree = Path(data.get("worktree_path") or state / "worktrees" / cid)
             _remove_worktree(repo, worktree)
-            _delete_branch(repo, str(data.get("branch") or f"living/{cid}"))
             meta_path.unlink(missing_ok=True)
             recovered.append(cid)
     _prune(repo)
     return recovered
+
+
+def living_branches(repo_root: Path) -> List[str]:
+    """Contract ids whose `living/<id>` branch still exists."""
+    repo = Path(repo_root).resolve()
+    output = _git(
+        repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/living/"]
+    )
+    ids: List[str] = []
+    for line in output.splitlines():
+        name = line.strip()
+        if not name.startswith("living/"):
+            continue
+        cid = name[len("living/") :]
+        if _CONTRACT_ID.match(cid):
+            ids.append(cid)
+    return ids
 
 
 def _parse_name_status(output: str) -> List[Change]:

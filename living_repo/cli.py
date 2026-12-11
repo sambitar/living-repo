@@ -13,8 +13,9 @@ from typing import List, Optional
 from skl import Completion, default_provider
 
 from .contracts import ContractRef, RunOutcome
+from .checkout import living_branches
 from .engine import LivingEngine
-from .errors import RtgitError, SetupError
+from .errors import CheckoutError, RtgitError, SetupError
 from .rtgit import CliRtgitGateway, MemoryRtgitGateway
 
 
@@ -187,10 +188,90 @@ def run_repo(args: argparse.Namespace) -> int:
                 print(f"setup error: {exc}", file=sys.stderr)
                 return 2
             outcomes.append(outcome)
+            if outcome.cleanup_error:
+                print(
+                    f"warning: {outcome.contract_id}: cleanup failed: "
+                    f"{outcome.cleanup_error}",
+                    file=sys.stderr,
+                )
             if outcome.dry_run:
                 if outcome.status != "valid":
                     code = 1
             elif not outcome.verified:
+                code = 1
+
+    if args.json:
+        print(json.dumps([asdict(outcome) for outcome in outcomes], indent=2))
+    else:
+        for outcome in outcomes:
+            detail = f" — {outcome.reason}" if outcome.reason else ""
+            location = (
+                f" ({outcome.branch} {outcome.commit})" if outcome.commit else ""
+            )
+            print(f"{outcome.contract_id}: {outcome.status}{location}{detail}")
+    return code
+
+
+def run_reconcile(args: argparse.Namespace) -> int:
+    """Finish or clean partial `living/<id>` branches left by a crash."""
+    repo = Path(args.repo).resolve()
+    if not repo.is_dir():
+        print(f"not a directory: {repo}", file=sys.stderr)
+        return 2
+    if not args.actor:
+        print(
+            "an RTGit actor is required: pass --actor or set LIVING_REPO_ACTOR",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        gateway = CliRtgitGateway(repo, actor=args.actor, no_sign=args.no_sign)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if args.contract:
+        targets = [args.contract]
+    else:
+        try:
+            targets = living_branches(repo)
+        except CheckoutError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+
+    if not targets:
+        if args.json:
+            print("[]")
+        else:
+            print("nothing to reconcile: no living/<id> branches")
+        return 0
+
+    outcomes: List[RunOutcome] = []
+    code = 0
+    with LivingEngine(repo, gateway, provider=default_provider()) as engine:
+        for contract_id in targets:
+            try:
+                outcome = engine.reconcile(contract_id, dry_run=args.dry_run)
+            except SetupError as exc:
+                print(f"setup error: {exc}", file=sys.stderr)
+                return 2
+            outcomes.append(outcome)
+            if outcome.cleanup_error:
+                print(
+                    f"warning: {contract_id}: cleanup failed: "
+                    f"{outcome.cleanup_error}",
+                    file=sys.stderr,
+                )
+            if outcome.status == "reconcile-failed" or (
+                not args.dry_run
+                and outcome.status
+                not in {
+                    "reconciled-verified",
+                    "reconciled-cleaned",
+                    "nothing-to-reconcile",
+                }
+            ):
                 code = 1
 
     if args.json:
@@ -214,6 +295,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_p.add_argument("repo", nargs="?", default=".", help="Path to a Git/RTGit repo")
     run_p.add_argument("--contract", help="Process one contract id")
     run_p.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="Finish or clean partial living/<id> branches left by a crash",
+    )
+    run_p.add_argument(
         "--dry-run", action="store_true", help="Validate without claiming or editing"
     )
     run_p.add_argument(
@@ -234,6 +320,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "demo":
         return run_demo()
+    if args.reconcile:
+        return run_reconcile(args)
     return run_repo(args)
 
 

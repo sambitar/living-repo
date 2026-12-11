@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import selectors
 import shlex
 import signal
 import subprocess
 import tempfile
+import time
 from typing import List, Optional, Sequence, Tuple
 
 from skl import Provider, Runtime, SqliteStore, Tool, default_provider
@@ -173,6 +175,21 @@ class LivingEngine:
             )
 
         try:
+            if Checkout.branch_exists(self.repo_path, contract_id):
+                message = (
+                    f"branch living/{contract_id} already exists; run with --reconcile"
+                )
+                return RunOutcome(
+                    contract_id=contract_id,
+                    skill=order.skill,
+                    status="needs-reconcile",
+                    reason=message,
+                    error=message,
+                )
+        except CheckoutError as exc:
+            raise SetupError(str(exc)) from exc
+
+        try:
             self.gateway.claim(contract_id)
         except ContractAlreadyClaimed as exc:
             return RunOutcome(
@@ -191,6 +208,8 @@ class LivingEngine:
         failure_kind = "transient"
         reason = ""
         status = "released"
+        cleanup_error: Optional[str] = None
+        verified_outcome: Optional[RunOutcome] = None
         try:
             checkout = Checkout.create(self.repo_path, contract_id)
             wt_gateway = (
@@ -314,7 +333,7 @@ class LivingEngine:
             )
 
             success = True
-            return RunOutcome(
+            verified_outcome = RunOutcome(
                 contract_id=contract_id,
                 skill=order.skill,
                 status="verified",
@@ -336,11 +355,24 @@ class LivingEngine:
             if checkout is not None:
                 try:
                     checkout.cleanup(success=success, keep_failed=keep_failed)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    cleanup_error = str(exc)
             if not success:
                 status = self._dispose(contract_id, failure_kind)
 
+        if success and verified_outcome is not None:
+            if cleanup_error:
+                verified_outcome.cleanup_error = cleanup_error
+                verified_outcome.error = f"cleanup failed: {cleanup_error}"
+            return verified_outcome
+
+        error = reason
+        if cleanup_error:
+            error = (
+                f"{error} (cleanup failed: {cleanup_error})"
+                if error
+                else f"cleanup failed: {cleanup_error}"
+            )
         return RunOutcome(
             contract_id=contract_id,
             skill=order.skill,
@@ -350,7 +382,8 @@ class LivingEngine:
             verified=False,
             reason=reason,
             tokens_used=tokens,
-            error=reason,
+            error=error,
+            cleanup_error=cleanup_error,
         )
 
     def _resolve(
@@ -498,6 +531,7 @@ class LivingEngine:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                     env=env,
+                    preexec_fn=_rlimit_preexec(profile.timeout_s),
                 )
             except OSError as exc:
                 return _CheckResult(
@@ -507,17 +541,25 @@ class LivingEngine:
                 )
 
             try:
-                output, _ = proc.communicate(timeout=profile.timeout_s)
-                timed_out = False
-            except subprocess.TimeoutExpired:
+                output, timed_out, truncated = _read_bounded(
+                    proc, profile.timeout_s, CHECK_OUTPUT_BYTES
+                )
+            finally:
+                if proc.poll() is None:
+                    _kill_group(proc)
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
                     pass
-                output, _ = proc.communicate()
-                timed_out = True
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
 
-        text = _cap(output.decode("utf-8", "replace"), CHECK_OUTPUT_BYTES)
+        text = output.decode("utf-8", "replace")
+        if truncated:
+            text += f"\n...[truncated at {CHECK_OUTPUT_BYTES} bytes]"
         if timed_out:
             return _CheckResult(
                 passed=False,
@@ -544,6 +586,191 @@ class LivingEngine:
         except Exception as exc:
             return f"disposition-failed: {exc}"
 
+    def reconcile(self, contract_id: str, *, dry_run: bool = False) -> RunOutcome:
+        """Finish or clean a partial `living/<id>` branch left by a crash."""
+        try:
+            lock = RepoLock(self.repo_path)
+        except CheckoutError as exc:
+            raise SetupError(str(exc)) from exc
+        try:
+            with lock:
+                return self._reconcile_locked(contract_id, dry_run=dry_run)
+        except CheckoutError as exc:
+            raise SetupError(str(exc)) from exc
+
+    def _reconcile_locked(self, contract_id: str, *, dry_run: bool) -> RunOutcome:
+        try:
+            live = self.gateway.load_contract(contract_id)
+        except RtgitError as exc:
+            raise SetupError(str(exc)) from exc
+
+        try:
+            checkout = Checkout.open_existing(self.repo_path, contract_id)
+        except CheckoutError as exc:
+            return RunOutcome(
+                contract_id=contract_id,
+                status="reconcile-failed",
+                error=str(exc),
+                reason=str(exc),
+            )
+        if checkout is None:
+            return RunOutcome(
+                contract_id=contract_id,
+                status="nothing-to-reconcile",
+                reason=f"no living/{contract_id} branch",
+            )
+
+        try:
+            branch_head = checkout.branch_head()
+            branch_record = checkout.read_branch_contract()
+        except CheckoutError as exc:
+            return RunOutcome(
+                contract_id=contract_id,
+                status="reconcile-failed",
+                error=str(exc),
+                reason=str(exc),
+            )
+
+        if branch_record is not None and branch_record.status == "verified":
+            cleanup_error = None
+            if not dry_run:
+                cleanup_error = self._cleanup_reconcile(checkout, keep_branch=True)
+            return RunOutcome(
+                contract_id=contract_id,
+                status=(
+                    "would-reconcile-verified" if dry_run else "reconciled-verified"
+                ),
+                verified=not dry_run,
+                branch=checkout.branch,
+                commit=branch_head,
+                reason="branch is already verified; orphan worktree removed",
+                cleanup_error=cleanup_error,
+                error=(f"cleanup failed: {cleanup_error}" if cleanup_error else None),
+            )
+
+        if branch_record is not None and branch_record.status in {
+            "accepted",
+            "active",
+            "completed",
+        }:
+            evidence_commit = self._passing_evidence_commit(
+                branch_record, checkout, branch_head
+            )
+            if evidence_commit is not None:
+                if dry_run:
+                    return RunOutcome(
+                        contract_id=contract_id,
+                        status="would-reconcile-verified",
+                        verified=True,
+                        branch=checkout.branch,
+                        commit=evidence_commit,
+                        reason=(
+                            "evidence is attached; complete/verify would be "
+                            "finished"
+                        ),
+                    )
+                try:
+                    checkout.ensure_worktree()
+                    gateway = (
+                        self.gateway.at_path(checkout.worktree_path)
+                        if hasattr(self.gateway, "at_path")
+                        else self.gateway
+                    )
+                    if branch_record.status != "completed":
+                        gateway.complete(contract_id)
+                    gateway.verify(
+                        contract_id, commit=evidence_commit, method="automated"
+                    )
+                except (CheckoutError, RtgitError) as exc:
+                    cleanup_error = self._cleanup_reconcile(
+                        checkout, keep_branch=False
+                    )
+                    disposition = self._dispose_if_open(live)
+                    return RunOutcome(
+                        contract_id=contract_id,
+                        status="reconciled-cleaned",
+                        reason=(
+                            f"verify failed ({exc}); branch removed; "
+                            f"contract {disposition}"
+                        ),
+                        error=str(exc),
+                        cleanup_error=cleanup_error,
+                    )
+                cleanup_error = self._cleanup_reconcile(checkout, keep_branch=True)
+                return RunOutcome(
+                    contract_id=contract_id,
+                    status="reconciled-verified",
+                    verified=True,
+                    branch=checkout.branch,
+                    commit=evidence_commit,
+                    reason="completed evidence verified",
+                    cleanup_error=cleanup_error,
+                    error=(
+                        f"cleanup failed: {cleanup_error}"
+                        if cleanup_error
+                        else None
+                    ),
+                )
+
+        if dry_run:
+            return RunOutcome(
+                contract_id=contract_id,
+                status="would-reconcile-clean",
+                reason=(
+                    "branch is incomplete; it would be removed and the contract "
+                    "released"
+                ),
+            )
+
+        cleanup_error = self._cleanup_reconcile(checkout, keep_branch=False)
+        disposition = self._dispose_if_open(live)
+        return RunOutcome(
+            contract_id=contract_id,
+            status="reconciled-cleaned",
+            reason=f"incomplete branch removed; contract {disposition}",
+            cleanup_error=cleanup_error,
+            error=(f"cleanup failed: {cleanup_error}" if cleanup_error else None),
+        )
+
+    @staticmethod
+    def _passing_evidence_commit(
+        record: ContractRecord, checkout: Checkout, branch_head: str
+    ) -> Optional[str]:
+        evidence = record.completion.get("evidence") or []
+        if not isinstance(evidence, list):
+            return None
+        for entry in reversed(evidence):
+            if not isinstance(entry, dict) or entry.get("result") != "pass":
+                continue
+            commit = entry.get("commit")
+            if (
+                isinstance(commit, str)
+                and commit
+                and checkout.is_ancestor(commit, branch_head)
+            ):
+                return commit
+        return None
+
+    def _cleanup_reconcile(
+        self, checkout: Checkout, *, keep_branch: bool
+    ) -> Optional[str]:
+        try:
+            checkout.cleanup(success=keep_branch)
+            return None
+        except Exception as exc:
+            return str(exc)
+
+    def _dispose_if_open(self, record: ContractRecord) -> str:
+        if record.status in {
+            "verified",
+            "rejected",
+            "cancelled",
+            "abandoned",
+            "superseded",
+        }:
+            return f"left-{record.status}"
+        return self._dispose(record.contract_id, "transient")
+
 
 def _usage(result) -> int:
     usage = getattr(result, "usage", None)
@@ -560,3 +787,118 @@ def _cap(text: str, limit: int) -> str:
         encoded[:limit].decode("utf-8", "replace")
         + f"\n...[truncated at {limit} bytes]"
     )
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _rlimit_preexec(timeout_s: float):
+    """Child preexec that bounds CPU time and open file descriptors on POSIX."""
+    if os.name != "posix":
+        return None
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    def apply() -> None:
+        try:
+            cpu = max(1, int(timeout_s) + 5)
+            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            limit = cpu if hard == resource.RLIM_INFINITY else min(cpu, hard)
+            if soft == resource.RLIM_INFINITY or soft > limit:
+                resource.setrlimit(resource.RLIMIT_CPU, (limit, hard))
+        except (OSError, ValueError):
+            pass
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            cap = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)
+            if soft == resource.RLIM_INFINITY or soft > cap:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+        except (OSError, ValueError):
+            pass
+
+    return apply
+
+
+def _read_bounded(
+    proc: subprocess.Popen, timeout_s: float, limit: int
+) -> Tuple[bytes, bool, bool]:
+    """Read stdout incrementally, keeping at most `limit` bytes in memory.
+
+    Output beyond the cap is discarded but the pipe keeps draining, so a check
+    that writes gigabytes costs O(1) memory. The deadline is enforced with
+    non-blocking reads and a selector, and a timed-out process group is killed.
+    """
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    selector = selectors.DefaultSelector()
+    selector.register(fd, selectors.EVENT_READ)  # skl-lint: allow (selectors, not SKL)
+    buf = bytearray()
+    truncated = False
+    timed_out = False
+    deadline = time.monotonic() + timeout_s
+
+    def consume(chunk: bytes) -> None:
+        nonlocal truncated
+        room = limit - len(buf)
+        if room > 0:
+            buf.extend(chunk[:room])
+        if len(chunk) > room:
+            truncated = True
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            if selector.select(timeout=min(deadline - now, 0.1)):
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                consume(chunk)
+            elif proc.poll() is not None:
+                break
+    finally:
+        selector.close()
+
+    if not timed_out and proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+        else:
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+
+    if timed_out:
+        _kill_group(proc)
+
+    drain_deadline = time.monotonic() + 2.0
+    while time.monotonic() < drain_deadline:
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.01)
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        consume(chunk)
+
+    return bytes(buf), timed_out, truncated

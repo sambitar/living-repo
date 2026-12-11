@@ -1,5 +1,6 @@
 """End-to-end tests for the living-repo engine and CLI."""
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -7,12 +8,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from skl import Completion
 
 from living_repo import LivingEngine, MemoryRtgitGateway
-from living_repo.checkout import git_common_dir
+from living_repo.checkout import Checkout, git_common_dir
 from living_repo.cli import main, run_demo
+from living_repo.config import CheckProfile
+from living_repo.engine import CHECK_OUTPUT_BYTES
 from living_repo.errors import SetupError
 from living_repo.scope import ContractScope
 
@@ -639,6 +643,245 @@ class EngineTests(unittest.TestCase):
             self.assertTrue(res.passed)
 
 
+    def test_check_output_is_bounded_and_truncated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            engine = LivingEngine(repo, MemoryRtgitGateway())
+            profile = CheckProfile(
+                name="spam",
+                command=(
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.write('x' * (2 * 1024 * 1024)); sys.stdout.flush()",
+                ),
+                timeout_s=10.0,
+            )
+
+            result = engine._run_check(profile, repo)
+            engine.close()
+
+            self.assertTrue(result.passed)
+            self.assertLessEqual(len(result.output.encode()), CHECK_OUTPUT_BYTES + 100)
+            self.assertIn("truncated", result.output)
+
+    def test_check_output_spam_times_out_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            engine = LivingEngine(repo, MemoryRtgitGateway())
+            profile = CheckProfile(
+                name="spam",
+                command=(
+                    sys.executable,
+                    "-c",
+                    "import sys\nwhile True:\n    sys.stdout.write('y' * 8192)\n    sys.stdout.flush()",
+                ),
+                timeout_s=0.5,
+            )
+
+            result = engine._run_check(profile, repo)
+            engine.close()
+
+            self.assertFalse(result.passed)
+            self.assertIn("timed out", result.output)
+            self.assertLessEqual(len(result.output.encode()), CHECK_OUTPUT_BYTES + 200)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX rlimits only")
+    def test_check_child_nofile_limit_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            engine = LivingEngine(repo, MemoryRtgitGateway())
+            code = (
+                "import resource, sys\n"
+                "soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+                "sys.stdout.write(str(soft))\n"
+                "sys.exit(0 if soft <= 1024 else 1)"
+            )
+            profile = CheckProfile(
+                name="limits",
+                command=(sys.executable, "-c", code),
+                timeout_s=5.0,
+            )
+
+            result = engine._run_check(profile, repo)
+            engine.close()
+
+            self.assertTrue(result.passed)
+            self.assertLessEqual(int(result.output.strip()), 1024)
+
+    def test_existing_branch_requires_reconcile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+            _git(repo, "branch", f"living/{contract_id}")
+
+            outcome = _process(repo, gateway, contract_id, HealingProvider())
+
+            self.assertEqual(outcome.status, "needs-reconcile")
+            self.assertIn("--reconcile", outcome.reason)
+            self.assertEqual(gateway.load_contract(contract_id).assignees, ())
+
+    def test_cleanup_failure_is_surfaced_on_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+
+            with mock.patch.object(
+                Checkout, "cleanup", side_effect=RuntimeError("cleanup boom")
+            ):
+                outcome = _process(repo, gateway, contract_id, HealingProvider())
+
+            self.assertTrue(outcome.verified)
+            self.assertEqual(outcome.cleanup_error, "cleanup boom")
+            self.assertIn("cleanup boom", outcome.error or "")
+
+    def test_cleanup_failure_is_surfaced_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+
+            with mock.patch.object(
+                Checkout, "cleanup", side_effect=RuntimeError("cleanup boom")
+            ):
+                outcome = _process(repo, gateway, contract_id, StillBrokenProvider())
+
+            self.assertEqual(outcome.status, "rejected")
+            self.assertEqual(outcome.cleanup_error, "cleanup boom")
+            self.assertIn("check failed", outcome.reason)
+            self.assertIn("cleanup boom", outcome.error or "")
+
+    def test_reconcile_cleans_an_incomplete_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+            gateway.claim(contract_id)
+
+            checkout = Checkout.create(repo, contract_id)
+            (checkout.worktree_path / "math_utils.py").write_text(
+                FIXED, encoding="utf-8"
+            )
+            checkout.stage_all()
+            checkout.commit("partial work")
+
+            with LivingEngine(repo, gateway) as engine:
+                outcome = engine.reconcile(contract_id)
+
+            self.assertEqual(outcome.status, "reconciled-cleaned")
+            self.assertFalse(_branch_exists(repo, f"living/{contract_id}"))
+            self.assertFalse(checkout.worktree_path.exists())
+            record = gateway.load_contract(contract_id)
+            self.assertEqual(record.status, "proposed")
+            self.assertEqual(record.assignees, ())
+
+    def test_reconcile_finishes_a_completed_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+            gateway.claim(contract_id)
+            gateway.accept(contract_id)
+            gateway.activate(contract_id)
+
+            checkout = Checkout.create(repo, contract_id)
+            (checkout.worktree_path / "math_utils.py").write_text(
+                FIXED, encoding="utf-8"
+            )
+            checkout.stage_all()
+            work_commit = checkout.commit("work")
+
+            payload = copy.deepcopy(dict(gateway.load_contract(contract_id).raw))
+            payload["status"] = "completed"
+            payload["completion"]["evidence"] = [
+                {
+                    "kind": "check",
+                    "name": "unit",
+                    "command": "true",
+                    "result": "pass",
+                    "commit": work_commit,
+                    "summary": "ok",
+                }
+            ]
+            contract_path = (
+                checkout.worktree_path
+                / ".rtgit"
+                / "contracts"
+                / f"{contract_id}.json"
+            )
+            contract_path.parent.mkdir(parents=True)
+            contract_path.write_text(json.dumps(payload), encoding="utf-8")
+            checkout.stage_all()
+            checkout.commit("rtgit: evidence + complete")
+
+            gateway.attach_evidence(
+                contract_id, name="unit", command="true", commit=work_commit
+            )
+            gateway.complete(contract_id)
+
+            with LivingEngine(repo, gateway) as engine:
+                outcome = engine.reconcile(contract_id)
+
+            self.assertEqual(outcome.status, "reconciled-verified")
+            self.assertTrue(outcome.verified)
+            self.assertTrue(_branch_exists(repo, f"living/{contract_id}"))
+            self.assertFalse(checkout.worktree_path.exists())
+            self.assertEqual(gateway.load_contract(contract_id).status, "verified")
+
+
+    def test_reconcile_completes_evidence_then_verifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+            gateway.claim(contract_id)
+            gateway.accept(contract_id)
+            gateway.activate(contract_id)
+
+            checkout = Checkout.create(repo, contract_id)
+            (checkout.worktree_path / "math_utils.py").write_text(
+                FIXED, encoding="utf-8"
+            )
+            checkout.stage_all()
+            work_commit = checkout.commit("work")
+
+            payload = copy.deepcopy(dict(gateway.load_contract(contract_id).raw))
+            payload["status"] = "active"
+            payload["completion"]["evidence"] = [
+                {
+                    "kind": "check",
+                    "name": "unit",
+                    "command": "true",
+                    "result": "pass",
+                    "commit": work_commit,
+                    "summary": "ok",
+                }
+            ]
+            contract_path = (
+                checkout.worktree_path
+                / ".rtgit"
+                / "contracts"
+                / f"{contract_id}.json"
+            )
+            contract_path.parent.mkdir(parents=True)
+            contract_path.write_text(json.dumps(payload), encoding="utf-8")
+            checkout.stage_all()
+            checkout.commit("rtgit: evidence")
+
+            gateway.attach_evidence(
+                contract_id, name="unit", command="true", commit=work_commit
+            )
+
+            with LivingEngine(repo, gateway) as engine:
+                outcome = engine.reconcile(contract_id)
+
+            self.assertEqual(outcome.status, "reconciled-verified")
+            self.assertEqual(gateway.load_contract(contract_id).status, "verified")
+            self.assertTrue(_branch_exists(repo, f"living/{contract_id}"))
+            self.assertFalse(checkout.worktree_path.exists())
+
+
 class CliTests(unittest.TestCase):
     def test_demo_exits_zero(self):
         self.assertEqual(run_demo(), 0)
@@ -650,6 +893,13 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(tmp)
             self.assertEqual(main(["run", str(repo), "--actor", ""]), 2)
+
+    def test_reconcile_without_actor_is_a_setup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp)
+            self.assertEqual(
+                main(["run", str(repo), "--reconcile", "--actor", ""]), 2
+            )
 
     def test_run_on_missing_directory_is_a_setup_error(self):
         self.assertEqual(main(["run", "/definitely/not/here"]), 2)
