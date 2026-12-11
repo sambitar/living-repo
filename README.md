@@ -56,7 +56,7 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 ## Trust and Containment
 
 - Worker skills propose typed whole-file replacements and deletions (`propose_edit`). They execute nothing; the host applies edits, and only inside the disposable Checkout.
-- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (only `PATH`, `HOME`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
+- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (`HOME` pointed at an empty temp directory; only `PATH`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
 - Write authority comes only from file claims whose mode is explicitly write-capable (`exclusive`, `shared`). Unknown modes fail closed, and non-file claims never grant write scope.
 - Sensitive paths (secrets, keys, `.git`) are never read or written. File contents handed to a worker are capped (256 KiB), symlinks escaping the repo are rejected, and skipped binaries are reported rather than hidden.
 - A Contract's description is data. The fenced ```` ```living-repo ```` JSON block is schema-validated, never executed.

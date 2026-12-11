@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
+import tempfile
 from typing import List, Optional, Sequence, Tuple
 
 from skl import Provider, Runtime, SqliteStore, Tool, default_provider
@@ -51,7 +52,6 @@ DIFF_BYTES = 256 * 1024
 CHECK_OUTPUT_BYTES = 64 * 1024
 _SAFE_CHECK_ENV_KEYS = (
     "PATH",
-    "HOME",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -487,33 +487,35 @@ class LivingEngine:
     def _run_check(self, profile: CheckProfile, cwd: Path) -> _CheckResult:
         env = {key: os.environ[key] for key in _SAFE_CHECK_ENV_KEYS if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        try:
-            proc = subprocess.Popen(
-                list(profile.command),
-                cwd=str(cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                env=env,
-            )
-        except OSError as exc:
-            return _CheckResult(
-                passed=False,
-                output=f"cannot run check: {exc}",
-                infrastructure_error=True,
-            )
-
-        try:
-            output, _ = proc.communicate(timeout=profile.timeout_s)
-            timed_out = False
-        except subprocess.TimeoutExpired:
+        with tempfile.TemporaryDirectory(prefix="living_check_home_") as check_home:
+            env["HOME"] = check_home
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            output, _ = proc.communicate()
-            timed_out = True
+                proc = subprocess.Popen(
+                    list(profile.command),
+                    cwd=str(cwd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    env=env,
+                )
+            except OSError as exc:
+                return _CheckResult(
+                    passed=False,
+                    output=f"cannot run check: {exc}",
+                    infrastructure_error=True,
+                )
+
+            try:
+                output, _ = proc.communicate(timeout=profile.timeout_s)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                output, _ = proc.communicate()
+                timed_out = True
 
         text = _cap(output.decode("utf-8", "replace"), CHECK_OUTPUT_BYTES)
         if timed_out:

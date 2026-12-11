@@ -611,7 +611,11 @@ class EngineTests(unittest.TestCase):
                 command=(
                     sys.executable,
                     "-c",
-                    "import os, sys; sys.exit(1 if 'DEEPSEEK_API_KEY' in os.environ or 'GITHUB_TOKEN' in os.environ else 0)",
+                    (
+                        "import os, sys; "
+                        f"bad = ('DEEPSEEK_API_KEY' in os.environ or 'GITHUB_TOKEN' in os.environ or os.environ.get('HOME') == {os.environ.get('HOME')!r}); "
+                        "sys.exit(1 if bad else 0)"
+                    ),
                 ),
                 timeout_s=5.0,
             )
