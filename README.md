@@ -56,7 +56,7 @@ If you care about building trustworthy, auditable AI infrastructure for humanity
 ## Trust and Containment
 
 - Worker skills propose typed whole-file replacements and deletions (`propose_edit`). They execute nothing; the host applies edits, and only inside the disposable Checkout.
-- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
+- The acceptance check is reviewed code committed in the repository, run as an argv array (never `shell=True`) from `.living-repo.toml` at the base commit (`HEAD`) with a scrubbed environment (only `PATH`, `HOME`, `TMPDIR`/`TEMP`/`TMP`, locale, and `VIRTUAL_ENV` — no API keys or tokens). **It is trusted code with repository access.** OS-level sandboxing is not implemented.
 - Write authority comes only from file claims whose mode is explicitly write-capable (`exclusive`, `shared`). Unknown modes fail closed, and non-file claims never grant write scope.
 - Sensitive paths (secrets, keys, `.git`) are never read or written. File contents handed to a worker are capped (256 KiB), symlinks escaping the repo are rejected, and skipped binaries are reported rather than hidden.
 - A Contract's description is data. The fenced ```` ```living-repo ```` JSON block is schema-validated, never executed.
@@ -139,7 +139,7 @@ Want CI failures to heal themselves and open verified Pull Requests automaticall
 
 ```sh
 .venv/bin/python -m unittest discover -s tests -t . -v
-.venv/bin/skl-lint .
+.venv/bin/skl-lint living_repo
 ```
 
 ---
@@ -156,12 +156,12 @@ living_repo/
   checkout.py      Lock, disposable worktree, ref snapshots, commit-set audit
   engine.py        LivingEngine: resolve -> claim -> Checkout -> propose -> check -> audit -> verify -> settle
   errors.py        Typed error hierarchy (SetupError, ConfigError, ScopeError, RtgitError, ...)
-  setup_skills.py  Generates skills/ packages via skl.create_skill
+  setup_skills.py  Generates living_repo/skills/ packages via skl.create_skill
   cli.py           living-repo demo | run
-skills/
-  test_healer/     Proposes minimal scoped fixes for failing checks
-  doc_syncer/      Keeps docs aligned with code changes
-  verifier/        Reject-only verifier returning a typed verdict
+  skills/
+    test_healer/   Proposes minimal scoped fixes for failing checks
+    doc_syncer/    Keeps docs aligned with code changes
+    verifier/      Reject-only verifier returning a typed verdict
 examples/
   github-action/   Drop-in GitHub Actions self-healing workflow template
 tests/

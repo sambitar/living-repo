@@ -8,7 +8,7 @@ from pathlib import Path
 import shlex
 import signal
 import subprocess
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from skl import Provider, Runtime, SqliteStore, Tool, default_provider
 
@@ -38,16 +38,31 @@ from .rtgit import RtgitGateway
 from .scope import (
     ContractScope,
     build_scope,
+    glob_match,
     is_sensitive,
     normalize_rel_path,
     parse_claims,
     resolve_within,
 )
 
-SKILLS_DIR = Path(__file__).resolve().parent.parent
+SKILLS_DIR = Path(__file__).resolve().parent
 READABLE_BYTES = 256 * 1024
 DIFF_BYTES = 256 * 1024
 CHECK_OUTPUT_BYTES = 64 * 1024
+_SAFE_CHECK_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "USER",
+    "LOGNAME",
+    "VIRTUAL_ENV",
+)
 
 
 class JudgmentFailure(Exception):
@@ -186,8 +201,22 @@ class LivingEngine:
             wt_gateway.accept(contract_id)
             wt_gateway.activate(contract_id)
             pre_work_head = checkout.head()
+            refs_before = checkout.snapshot_refs()
 
-            file_contents, skipped = self._read_readable(checkout.worktree_path, scope)
+            initial_check = self._run_check(profile, checkout.worktree_path)
+            try:
+                checkout.assert_head(pre_work_head)
+                Checkout.assert_refs_unchanged(refs_before, checkout.snapshot_refs())
+            except CheckoutError as exc:
+                raise JudgmentFailure(
+                    f"check tampered with the repository: {exc}"
+                ) from exc
+            file_contents, skipped = self._read_readable(
+                checkout.worktree_path,
+                scope,
+                protected_paths=profile.protected_paths,
+                sensitive_paths=config.sensitive_paths,
+            )
             edit_tool = Tool(
                 name="propose_edit",
                 description=(
@@ -202,6 +231,7 @@ class LivingEngine:
                 objective=order.objective,
                 writable_paths=order.writable_paths,
                 file_contents=file_contents,
+                check_output=initial_check.output,
                 skipped=skipped,
             )
             with self._runtime(self.provider) as runtime:
@@ -218,7 +248,6 @@ class LivingEngine:
             applied = self._apply_edits(checkout, edits, scope)
 
             head_before = checkout.head()
-            refs_before = checkout.snapshot_refs()
             check = self._run_check(profile, checkout.worktree_path)
             try:
                 checkout.assert_head(head_before)
@@ -375,7 +404,12 @@ class LivingEngine:
         )
 
     def _read_readable(
-        self, root: Path, scope: ContractScope
+        self,
+        root: Path,
+        scope: ContractScope,
+        *,
+        protected_paths: Sequence[str] = (),
+        sensitive_paths: Sequence[str] = (),
     ) -> Tuple[str, List[str]]:
         chunks: List[str] = []
         skipped: List[str] = []
@@ -385,11 +419,16 @@ class LivingEngine:
             rel_dir = os.path.relpath(dirpath, root)
             prefix = "" if rel_dir == "." else Path(rel_dir).as_posix() + "/"
             dirnames[:] = sorted(
-                name for name in dirnames if not is_sensitive(prefix + name)
+                name
+                for name in dirnames
+                if not is_sensitive(prefix + name, sensitive_paths)
             )
             for name in sorted(filenames):
                 rel = prefix + name
-                if not scope.permits_read(rel):
+                if is_sensitive(rel, sensitive_paths):
+                    continue
+                is_protected = any(glob_match(p, rel) for p in protected_paths)
+                if not (scope.permits_read(rel) or is_protected):
                     continue
                 try:
                     target = resolve_within(root, rel)
@@ -446,7 +485,7 @@ class LivingEngine:
         return applied
 
     def _run_check(self, profile: CheckProfile, cwd: Path) -> _CheckResult:
-        env = os.environ.copy()
+        env = {key: os.environ[key] for key in _SAFE_CHECK_ENV_KEYS if key in os.environ}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
             proc = subprocess.Popen(

@@ -23,5 +23,11 @@ Homepage = "https://github.com/sambitar/living-repo"
 Repository = "https://github.com/sambitar/living-repo"
 Issues = "https://github.com/sambitar/living-repo/issues"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 include = ["living_repo*"]
+
+[tool.setuptools.package-data]
+living_repo = ["skills/*/SKILL.md", "skills/*/skill.json"]

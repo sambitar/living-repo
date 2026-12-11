@@ -1,8 +1,8 @@
 {
   "apiVersion": "skl/v1",
-  "name": "test_healer",
+  "name": "doc_syncer",
   "version": "0.1.0",
-  "description": "Diagnose a failing check and propose minimal scoped fixes.",
+  "description": "Update documentation to stay accurate with code changes.",
   "model": null,
   "mode": "actions",
   "input": {
@@ -24,6 +24,9 @@
         }
       },
       "file_contents": {
+        "type": "string"
+      },
+      "check_output": {
         "type": "string"
       },
       "skipped": {

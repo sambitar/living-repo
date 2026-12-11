@@ -30,6 +30,7 @@ class WorkInput:
     objective: str
     writable_paths: List[str]
     file_contents: str
+    check_output: str = ""
     skipped: List[str] = field(default_factory=list)
 
 

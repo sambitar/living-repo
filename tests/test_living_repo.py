@@ -52,7 +52,13 @@ def _branch_exists(repo: Path, branch: str) -> bool:
 
 
 def _make_repo(
-    tmp: str, *, command=None, extra_files=None, symlinks=None, timeout=30
+    tmp: str,
+    *,
+    command=None,
+    extra_files=None,
+    symlinks=None,
+    timeout=30,
+    protected_paths=None,
 ) -> Path:
     repo = Path(tmp) / "repo"
     repo.mkdir()
@@ -73,10 +79,16 @@ def _make_repo(
         "unittest",
         "test_math_utils.py",
     ]
+    protected_line = (
+        f"protected_paths = {json.dumps(list(protected_paths))}\n"
+        if protected_paths is not None
+        else ""
+    )
     (repo / ".living-repo.toml").write_text(
         "[check_profiles.unit]\n"
         f"command = {json.dumps(check_command)}\n"
-        f"timeout_s = {timeout}\n",
+        f"timeout_s = {timeout}\n"
+        f"{protected_line}",
         encoding="utf-8",
     )
     _git(repo, "add", "-A")
@@ -550,6 +562,77 @@ class EngineTests(unittest.TestCase):
             self.assertIn("hello", text)
             self.assertTrue(any("blob.bin (binary)" in item for item in skipped))
             engine.close()
+
+    def test_worker_receives_failing_check_output_and_protected_tests(self):
+        captured = {}
+
+        class InspectingProvider(HealingProvider):
+            def complete(self, *, system, user, model=None, name=None, response_format=None, history=None):
+                if name != "verifier":
+                    captured["work_input"] = json.loads(user)
+                return super().complete(
+                    system=system,
+                    user=user,
+                    model=model,
+                    name=name,
+                    response_format=response_format,
+                    history=history,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(tmp, protected_paths=["test_math_utils.py"])
+            gateway = MemoryRtgitGateway()
+            contract_id = _contract(gateway).contract_id
+
+            outcome = _process(repo, gateway, contract_id, InspectingProvider())
+
+            self.assertTrue(outcome.verified)
+            work = captured["work_input"]
+            self.assertIn("FAIL", work["check_output"])
+            self.assertIn("test_math_utils.py", work["file_contents"])
+            self.assertNotIn("test_math_utils.py", work["writable_paths"])
+
+    def test_check_environment_is_scrubbed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(
+                tmp,
+                command=[
+                    sys.executable,
+                    "-c",
+                    "import os, sys; sys.exit(1 if 'DEEPSEEK_API_KEY' in os.environ or 'GITHUB_TOKEN' in os.environ else 0)",
+                ],
+            )
+            gateway = MemoryRtgitGateway(actor="prt_test")
+            engine = LivingEngine(repo, gateway)
+            from living_repo.config import CheckProfile
+
+            profile = CheckProfile(
+                name="env",
+                command=(
+                    sys.executable,
+                    "-c",
+                    "import os, sys; sys.exit(1 if 'DEEPSEEK_API_KEY' in os.environ or 'GITHUB_TOKEN' in os.environ else 0)",
+                ),
+                timeout_s=5.0,
+            )
+            old_key = os.environ.get("DEEPSEEK_API_KEY")
+            old_tok = os.environ.get("GITHUB_TOKEN")
+            os.environ["DEEPSEEK_API_KEY"] = "sk-secret"
+            os.environ["GITHUB_TOKEN"] = "ghp-secret"
+            try:
+                res = engine._run_check(profile, repo)
+            finally:
+                if old_key is None:
+                    os.environ.pop("DEEPSEEK_API_KEY", None)
+                else:
+                    os.environ["DEEPSEEK_API_KEY"] = old_key
+                if old_tok is None:
+                    os.environ.pop("GITHUB_TOKEN", None)
+                else:
+                    os.environ["GITHUB_TOKEN"] = old_tok
+                engine.close()
+
+            self.assertTrue(res.passed)
 
 
 class CliTests(unittest.TestCase):

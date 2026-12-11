@@ -7,12 +7,12 @@ from skl import SkillSpec, Tool, create_skill
 
 from .contracts import ProposedEdit, VerificationInput, VerificationVerdict, WorkInput
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PACKAGE_ROOT = Path(__file__).resolve().parent
 
 
 def setup_skills(root: Optional[Path] = None, *, force: bool = False) -> None:
     """Create the test_healer, doc_syncer, and verifier skill packages."""
-    target = Path(root) if root else PROJECT_ROOT
+    target = Path(root) if root else PACKAGE_ROOT
     propose_edit = Tool(
         name="propose_edit",
         description=(
@@ -26,7 +26,8 @@ def setup_skills(root: Optional[Path] = None, *, force: bool = False) -> None:
             name="test_healer",
             description="Diagnose a failing check and propose minimal scoped fixes.",
             task=(
-                "Inspect the objective, writable paths, and file contents, then "
+                "Inspect the objective, failing check_output, writable paths, and "
+                "read-only file contents (including protected test files), then "
                 "propose minimal edits using `propose_edit` (op `replace` or "
                 "`delete`) so the acceptance check passes."
             ),
@@ -76,4 +77,4 @@ def setup_skills(root: Optional[Path] = None, *, force: bool = False) -> None:
 
 if __name__ == "__main__":
     setup_skills(force=True)
-    print(f"Created skill packages in {PROJECT_ROOT / 'skills'}")
+    print(f"Created skill packages in {PACKAGE_ROOT / 'skills'}")
